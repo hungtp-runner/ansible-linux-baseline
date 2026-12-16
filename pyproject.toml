@@ -1,0 +1,6 @@
+[project]
+name = "ansible-linux-baseline"
+version = "0.1.0"
+description = "Guarded Ubuntu server baseline with offline and disposable-container verification"
+requires-python = ">=3.10"
+dependencies = []

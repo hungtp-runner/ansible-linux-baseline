@@ -1,0 +1,13 @@
+{
+  "host": "baseline-01.lab.example.com",
+  "bootstrap_user": "automation",
+  "controller_address": "192.0.2.100",
+  "controller_host": "controller.lab.example.com",
+  "timezone": "UTC",
+  "ssh_key_only": false,
+  "verify_time_sync": true,
+  "nofile_soft": 4096,
+  "nofile_hard": 8192,
+  "journal_max_mib": 128,
+  "retention_days": 7
+}

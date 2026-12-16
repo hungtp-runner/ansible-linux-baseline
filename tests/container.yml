@@ -1,0 +1,129 @@
+---
+- name: Exercise real file configuration in a disposable Ubuntu container only
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars:
+    baseline_profile: "{{ lookup('file', playbook_dir ~ '/../examples/baseline.json') | from_json | combine({'ssh_key_only': true}) }}"
+    baseline_container_test: true
+    baseline_manage_services: false
+    baseline_install_packages: false
+  tasks:
+    - name: Refuse this integration test outside its Docker marker
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'BASELINE_CONTAINER_TEST') == '1'
+          - ansible_facts.virtualization_type == 'docker'
+          - ansible_facts.distribution_version == '26.04'
+    - name: Validate test profile with the same CLI as the apply entry point
+      ansible.builtin.command:
+        argv: [python3, '-m', baseline, '--spec', /work/examples/baseline.json]
+        chdir: /work
+      changed_when: false
+    - name: Provide sshd runtime directory without starting an SSH daemon
+      ansible.builtin.file:
+        path: /run/sshd
+        state: directory
+        mode: '0755'
+    - name: First application of the real reusable role
+      ansible.builtin.include_role:
+        name: server_baseline
+    - name: Require initial owned file creation
+      ansible.builtin.assert:
+        that:
+          - baseline_journal_config.changed
+          - baseline_limits_config.changed
+          - baseline_logrotate_config.changed
+          - baseline_ssh_candidate.changed
+    - name: Apply the same role a second time
+      ansible.builtin.include_role:
+        name: server_baseline
+    - name: Require managed-file idempotence
+      ansible.builtin.assert:
+        that:
+          - not baseline_journal_config.changed
+          - not baseline_limits_config.changed
+          - not baseline_logrotate_config.changed
+          - not baseline_ssh_candidate.changed
+    - name: Verify journal fields with a parser (not a running journald instance)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - '-c'
+          - >-
+            import configparser;
+            c=configparser.ConfigParser(); c.read('/etc/systemd/journald.conf.d/90-portfolio.conf');
+            assert c['Journal']['Storage']=='persistent';
+            assert c['Journal']['SystemMaxUse']=='128M';
+            assert c['Journal']['MaxRetentionSec']=='7day'
+      changed_when: false
+    - name: Exercise native logrotate parser without rotating files
+      ansible.builtin.command:
+        argv: [/usr/sbin/logrotate, '--debug', /etc/logrotate.d/portfolio-baseline]
+      changed_when: false
+    - name: Preserve good owned SSH contents for failure-path checks
+      ansible.builtin.slurp:
+        src: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+      register: good_ssh
+    - name: Exercise overridden SSH policy validation and rollback
+      block:
+        - name: Inject a valid earlier drop-in that overrides the desired policy
+          ansible.builtin.copy:
+            content: "PasswordAuthentication yes\n"
+            dest: /etc/ssh/sshd_config.d/00-aaa-test.conf
+            mode: '0644'
+        - name: Make the previous owned snippet distinguishable from the candidate
+          ansible.builtin.copy:
+            content: "{{ good_ssh.content | b64decode | replace('MaxAuthTries 3', 'MaxAuthTries 4') }}"
+            dest: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+            mode: '0644'
+        - name: Expect refusal and restoration of existing owned file
+          block:
+            - name: Attempt conflicting effective SSH policy
+              ansible.builtin.include_role:
+                name: server_baseline
+            - name: Fail if an overridden policy was accepted
+              ansible.builtin.fail:
+                msg: Unexpected SSH policy acceptance.
+          rescue:
+            - name: Require the specific rollback failure, not an unrelated error
+              ansible.builtin.assert:
+                that: "'owned snippet restored/removed' in ansible_failed_result.msg"
+        - name: Read restored owned snippet
+          ansible.builtin.slurp:
+            src: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+          register: restored_ssh
+        - name: Require exact previous content restoration
+          ansible.builtin.assert:
+            that: (restored_ssh.content | b64decode) == (good_ssh.content | b64decode | replace('MaxAuthTries 3', 'MaxAuthTries 4'))
+        - name: Remove only the owned snippet to test first-install failure
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+            state: absent
+        - name: Expect refusal and removal of the newly created candidate
+          block:
+            - name: Attempt new candidate under an earlier conflicting policy
+              ansible.builtin.include_role:
+                name: server_baseline
+            - name: Fail if first-install conflict was accepted
+              ansible.builtin.fail:
+                msg: Unexpected first-install acceptance.
+          rescue:
+            - name: Require the specific rollback failure again
+              ansible.builtin.assert:
+                that: "'owned snippet restored/removed' in ansible_failed_result.msg"
+        - name: Inspect absent candidate after first-install rollback
+          ansible.builtin.stat:
+            path: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+          register: rejected_candidate
+        - name: Require new candidate removal
+          ansible.builtin.assert:
+            that: not rejected_candidate.stat.exists
+      always:
+        - name: Remove only the injected test drop-in
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/00-aaa-test.conf
+            state: absent
+    - name: Restore a passing role state after failure-path checks
+      ansible.builtin.include_role:
+        name: server_baseline

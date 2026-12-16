@@ -1,0 +1,7 @@
+# Managed by ansible-linux-baseline
+# Policy, not proof of actual disk usage.
+[Journal]
+Storage=persistent
+Compress=yes
+SystemMaxUse={{ baseline_profile.journal_max_mib }}M
+MaxRetentionSec={{ baseline_profile.retention_days }}day

@@ -1,0 +1,4 @@
+---
+baseline_container_test: false
+baseline_manage_services: true
+baseline_install_packages: true

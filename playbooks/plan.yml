@@ -1,0 +1,20 @@
+---
+- name: Review baseline intent without connecting to a server
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    baseline_spec_file: "{{ repo_root }}/examples/baseline.json"
+    baseline_python: python3
+  tasks:
+    - name: Validate and plan configuration offline
+      ansible.builtin.command:
+        argv: ["{{ baseline_python }}", '-m', baseline, '--spec', "{{ baseline_spec_file }}"]
+        chdir: "{{ repo_root }}"
+      changed_when: false
+      check_mode: false
+      register: baseline_plan
+    - name: Display scope and proposed managed files
+      ansible.builtin.debug:
+        msg: "{{ baseline_plan.stdout | from_json }}"

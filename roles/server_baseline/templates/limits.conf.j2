@@ -1,0 +1,4 @@
+# Managed by ansible-linux-baseline
+# PAM login limits only; systemd service limits are separate.
+{{ baseline_profile.bootstrap_user }} soft nofile {{ baseline_profile.nofile_soft }}
+{{ baseline_profile.bootstrap_user }} hard nofile {{ baseline_profile.nofile_hard }}

@@ -1,0 +1,13 @@
+# Managed by ansible-linux-baseline
+# Only this dedicated directory is owned by this policy.
+# Producers must reopen files correctly; no copytruncate/data-loss workaround.
+/var/log/portfolio-baseline/*.log {
+    daily
+    rotate {{ baseline_profile.retention_days }}
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root root
+    su root root
+}

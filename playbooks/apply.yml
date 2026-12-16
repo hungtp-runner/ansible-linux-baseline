@@ -1,0 +1,94 @@
+---
+- name: Apply an explicitly acknowledged baseline to one lab server
+  hosts: baseline_servers
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    baseline_spec_file: "{{ repo_root }}/examples/baseline.json"
+    baseline_profile: "{{ lookup('file', baseline_spec_file) | from_json }}"
+    baseline_allow_apply: false
+    baseline_confirmation: ''
+    baseline_expected_machine_id: ''
+    baseline_ssh_confirmation: ''
+    baseline_python: python3
+    baseline_container_test: false
+    baseline_manage_services: true
+    baseline_install_packages: true
+  tasks:
+    - name: Guard apply scope before opening a connection
+      ansible.builtin.assert:
+        that:
+          - baseline_allow_apply | bool
+          - not ansible_check_mode
+          - not baseline_container_test
+          - baseline_manage_services | bool
+          - baseline_install_packages | bool
+          - ansible_play_hosts_all | length == 1
+          - inventory_hostname == baseline_profile.host
+          - ansible_user | default('') == baseline_profile.bootstrap_user
+          - baseline_confirmation == 'APPLY-' ~ baseline_profile.host
+          - baseline_expected_machine_id is match('^[0-9a-f]{32}$')
+          - baseline_expected_machine_id != '00000000000000000000000000000000'
+        fail_msg: One lab host, apply opt-in, expected machine ID and exact APPLY-FQDN confirmation are required; check/container modes are refused.
+    - name: Validate profile on controller before any remote change
+      ansible.builtin.command:
+        argv: ["{{ baseline_python }}", '-m', baseline, '--spec', "{{ baseline_spec_file }}"]
+        chdir: "{{ repo_root }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+    - name: Read host facts after acknowledgement
+      ansible.builtin.setup:
+    - name: Confirm intended machine and Ubuntu profile
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.machine_id == baseline_expected_machine_id
+          - ansible_facts.fqdn == baseline_profile.host
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '26.04'
+          - ansible_facts.virtualization_type not in ['docker', 'container', 'lxc']
+    - name: Require a separate SSH acknowledgement and direct-key probe inputs
+      when: baseline_profile.ssh_key_only
+      ansible.builtin.assert:
+        that:
+          - baseline_ssh_confirmation == 'KEYONLY-' ~ baseline_profile.host
+          - ansible_ssh_private_key_file is defined
+          - ansible_ssh_private_key_file is match('^/[A-Za-z0-9_./-]+$')
+          - ansible_host | default(inventory_hostname) is match('^[A-Za-z0-9][A-Za-z0-9.-]*$')
+          - ansible_port | default(22) | int >= 1
+          - ansible_port | default(22) | int <= 65535
+    - name: Build a fresh strict key-only SSH probe without a shell or shared control connection
+      when: baseline_profile.ssh_key_only
+      ansible.builtin.set_fact:
+        baseline_probe_argv: >-
+          {{ ['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+              '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no',
+              '-o', 'StrictHostKeyChecking=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+              '-o', 'ConnectTimeout=10', '-i', ansible_ssh_private_key_file,
+              '-p', (ansible_port | default(22) | string),
+              baseline_profile.bootstrap_user ~ '@' ~ (ansible_host | default(inventory_hostname)),
+              '/usr/bin/id', '-un'] }}
+    - name: Prove fresh key login before disabling password authentication
+      when: baseline_profile.ssh_key_only
+      ansible.builtin.command:
+        argv: "{{ baseline_probe_argv }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      register: baseline_key_probe
+      failed_when: baseline_key_probe.rc != 0 or baseline_key_probe.stdout | trim != baseline_profile.bootstrap_user
+    - name: Apply the reusable baseline role
+      ansible.builtin.include_role:
+        name: server_baseline
+    - name: Prove fresh key login after any SSH reload (no password fallback)
+      when: baseline_profile.ssh_key_only
+      ansible.builtin.command:
+        argv: "{{ baseline_probe_argv }}"
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      register: baseline_post_probe
+      failed_when: baseline_post_probe.rc != 0 or baseline_post_probe.stdout | trim != baseline_profile.bootstrap_user

@@ -1,0 +1,146 @@
+---
+- name: Require supported OS and keep file-only exceptions inside the disposable container test
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Ubuntu'
+      - ansible_facts.distribution_version == '26.04'
+      - (baseline_manage_services | bool and baseline_install_packages | bool) or (baseline_container_test | bool and ansible_facts.virtualization_type == 'docker')
+
+- name: Audit existing NTP synchronization before system changes
+  when: baseline_manage_services | bool and baseline_profile.verify_time_sync
+  ansible.builtin.command:
+    argv: [timedatectl, show, '--property=NTPSynchronized', '--value']
+  register: baseline_time
+  changed_when: false
+  failed_when: baseline_time.rc != 0 or baseline_time.stdout | trim != 'yes'
+
+- name: Install only the minimal baseline package set
+  when: baseline_install_packages | bool
+  ansible.builtin.apt:
+    name: [ca-certificates, curl, logrotate]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 300
+
+- name: Inspect owned configuration and log directories without following links
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - /etc/systemd/journald.conf.d
+    - /etc/security/limits.d
+    - /var/log/portfolio-baseline
+  register: baseline_directories
+
+- name: Refuse unexpected directory targets
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists or (item.stat.isdir | default(false))
+      - not (item.stat.islnk | default(false))
+  loop: "{{ baseline_directories.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Create managed drop-in directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop: [/etc/systemd/journald.conf.d, /etc/security/limits.d]
+
+- name: Create dedicated log directory without touching application logs
+  ansible.builtin.file:
+    path: /var/log/portfolio-baseline
+    state: directory
+    owner: root
+    group: root
+    mode: '0750'
+
+- name: Inspect exact managed file targets
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: >-
+    {{ ['/etc/systemd/journald.conf.d/90-portfolio.conf',
+        '/etc/security/limits.d/90-portfolio.conf', '/etc/logrotate.d/portfolio-baseline']
+       + (['/etc/ssh/sshd_config.d/00-portfolio-baseline.conf'] if baseline_profile.ssh_key_only else []) }}
+  register: baseline_files
+
+- name: Refuse links or nonregular managed file paths
+  ansible.builtin.assert:
+    that:
+      - not item.stat.exists or (item.stat.isreg | default(false))
+      - not (item.stat.islnk | default(false))
+  loop: "{{ baseline_files.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Read existing managed files to avoid adopting foreign configuration
+  when: item.stat.exists
+  ansible.builtin.slurp:
+    src: "{{ item.item }}"
+  loop: "{{ baseline_files.results }}"
+  register: baseline_previous
+  no_log: true
+
+- name: Require ownership marker for every existing managed file
+  when: not (item.skipped | default(false))
+  ansible.builtin.assert:
+    that: (item.content | b64decode).startswith('# Managed by ansible-linux-baseline\n')
+    fail_msg: A target path contains foreign configuration; review it manually rather than overwriting it.
+  loop: "{{ baseline_previous.results }}"
+  no_log: true
+
+- name: Configure bounded journal retention
+  ansible.builtin.template:
+    src: journald.conf.j2
+    dest: /etc/systemd/journald.conf.d/90-portfolio.conf
+    owner: root
+    group: root
+    mode: '0644'
+  register: baseline_journal_config
+
+- name: Configure scoped PAM login file limits
+  ansible.builtin.template:
+    src: limits.conf.j2
+    dest: /etc/security/limits.d/90-portfolio.conf
+    owner: root
+    group: root
+    mode: '0644'
+  register: baseline_limits_config
+
+- name: Validate and install scoped log rotation policy
+  ansible.builtin.template:
+    src: logrotate.conf.j2
+    dest: /etc/logrotate.d/portfolio-baseline
+    owner: root
+    group: root
+    mode: '0644'
+    validate: /usr/sbin/logrotate --debug %s
+  register: baseline_logrotate_config
+
+- name: Read existing timezone before considering a change
+  when: baseline_manage_services | bool
+  ansible.builtin.command:
+    argv: [timedatectl, show, '--property=Timezone', '--value']
+  register: baseline_timezone
+  changed_when: false
+
+- name: Set only the requested timezone (not time or NTP source)
+  when: baseline_manage_services | bool and baseline_timezone.stdout | trim != baseline_profile.timezone
+  ansible.builtin.command:
+    argv: [timedatectl, set-timezone, "{{ baseline_profile.timezone }}"]
+  changed_when: true
+
+- name: Restart journald only after a changed drop-in
+  when: baseline_manage_services | bool and baseline_journal_config.changed
+  ansible.builtin.systemd_service:
+    name: systemd-journald
+    state: restarted
+
+- name: Apply separately opted-in SSH configuration
+  when: baseline_profile.ssh_key_only
+  ansible.builtin.include_tasks: ssh.yml

@@ -1,0 +1,21 @@
+name: Baseline offline and disposable-container checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements-ansible.txt
+      - run: python -m unittest discover -s tests -v
+      - run: ansible-playbook playbooks/plan.yml --syntax-check
+      - run: ansible-playbook -i tests/guard-inventory.ini playbooks/apply.yml --syntax-check
+      - run: ansible-playbook playbooks/plan.yml
+      - run: ansible-playbook playbooks/plan.yml --check
+      - run: docker --host unix:///var/run/docker.sock build --label portfolio.project=ansible-linux-baseline -t portfolio-linux-baseline:ubuntu2604 -f tests/Dockerfile .
+      - run: docker --host unix:///var/run/docker.sock run --rm --network none --cap-drop ALL --security-opt no-new-privileges --env BASELINE_CONTAINER_TEST=1 --label portfolio.project=ansible-linux-baseline portfolio-linux-baseline:ubuntu2604
+      - run: docker --host unix:///var/run/docker.sock run --rm --network none --cap-drop ALL --security-opt no-new-privileges --label portfolio.project=ansible-linux-baseline portfolio-linux-baseline:ubuntu2604 python3 -m unittest discover -s tests -v

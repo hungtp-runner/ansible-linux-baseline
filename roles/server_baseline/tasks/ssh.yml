@@ -1,0 +1,81 @@
+---
+- name: Require an existing SSH include directory (do not invent a disabled path)
+  ansible.builtin.stat:
+    path: /etc/ssh/sshd_config.d
+    follow: false
+  register: baseline_ssh_directory
+- name: Reject missing or redirected SSH directory
+  ansible.builtin.assert:
+    that:
+      - baseline_ssh_directory.stat.isdir | default(false)
+      - not (baseline_ssh_directory.stat.islnk | default(false))
+- name: Read whether this role already owns an SSH snippet
+  ansible.builtin.stat:
+    path: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+    follow: false
+  register: baseline_old_ssh
+- name: Preserve previous owned snippet privately for validation rollback
+  when: baseline_old_ssh.stat.exists
+  ansible.builtin.slurp:
+    src: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+  register: baseline_old_ssh_content
+  no_log: true
+
+- name: Validate the candidate in the real SSH include hierarchy
+  block:
+    - name: Validate standalone syntax before atomically writing candidate
+      ansible.builtin.template:
+        src: ssh.conf.j2
+        dest: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+        owner: root
+        group: root
+        mode: '0644'
+        validate: /usr/sbin/sshd -t -f %s
+      register: baseline_ssh_candidate
+    - name: Validate full sshd configuration before any reload
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, '-t']
+      changed_when: false
+    - name: Inspect effective configuration for the expected controller/user context
+      ansible.builtin.command:
+        argv:
+          - /usr/sbin/sshd
+          - '-T'
+          - '-C'
+          - "user={{ baseline_profile.bootstrap_user }},host={{ baseline_profile.controller_host }},addr={{ baseline_profile.controller_address }}"
+      register: baseline_effective_ssh
+      changed_when: false
+    - name: Refuse ignored or overridden key-only policy before reload
+      ansible.builtin.assert:
+        that:
+          - "'passwordauthentication no' in baseline_effective_ssh.stdout_lines"
+          - "'kbdinteractiveauthentication no' in baseline_effective_ssh.stdout_lines"
+          - "'pubkeyauthentication yes' in baseline_effective_ssh.stdout_lines"
+          - "'authenticationmethods publickey' in baseline_effective_ssh.stdout_lines"
+          - "'permitrootlogin no' in baseline_effective_ssh.stdout_lines"
+          - "'gssapiauthentication no' in baseline_effective_ssh.stdout_lines"
+          - "'hostbasedauthentication no' in baseline_effective_ssh.stdout_lines"
+  rescue:
+    - name: Restore the previous owned SSH snippet after validation failure
+      when: baseline_old_ssh.stat.exists
+      ansible.builtin.copy:
+        content: "{{ baseline_old_ssh_content.content | b64decode }}"
+        dest: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+        owner: root
+        group: root
+        mode: '0644'
+      no_log: true
+    - name: Remove only the new owned snippet when there was no predecessor
+      when: not baseline_old_ssh.stat.exists
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d/00-portfolio-baseline.conf
+        state: absent
+    - name: Report failed validation without reloading SSH
+      ansible.builtin.fail:
+        msg: SSH validation/effective policy failed; owned snippet restored/removed and no SSH reload attempted.
+
+- name: Reload SSH only after candidate and effective-policy checks passed
+  when: baseline_manage_services | bool and baseline_ssh_candidate.changed
+  ansible.builtin.systemd_service:
+    name: ssh
+    state: reloaded
